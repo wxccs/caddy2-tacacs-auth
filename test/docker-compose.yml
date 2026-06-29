@@ -1,0 +1,32 @@
+# End-to-end integration environment for caddy2-tacacs-auth.
+#
+#   tacacs : third-party TACACS+ server (Marc Huber tac_plus, via the
+#            dchidell/docker-tacacs image) with our test user database
+#   caddy  : Caddy built with the local module via xcaddy, exposing :8080
+#
+# Only the Caddy image is built locally. Build-time network settings are taken
+# from the environment and are never hardcoded: export HTTP_PROXY / HTTPS_PROXY
+# and/or GOPROXY before `docker compose build` if your environment needs them.
+services:
+  tacacs:
+    image: dchidell/docker-tacacs
+    volumes:
+      - ./tacacs/tac_plus.cfg:/etc/tac_plus/tac_plus.cfg:ro
+    # Exposed on the internal network only; Caddy reaches it as "tacacs:49".
+
+  caddy:
+    build:
+      # Build context is the repository root so xcaddy can use the local
+      # module source; the Dockerfile lives under test/caddy.
+      context: ..
+      dockerfile: test/caddy/Dockerfile
+      args:
+        http_proxy: ${HTTP_PROXY:-}
+        https_proxy: ${HTTPS_PROXY:-}
+        GOPROXY: ${GOPROXY:-}
+    depends_on:
+      - tacacs
+    ports:
+      # Host port 38080 avoids colliding with other services commonly bound
+      # to 8080. Override the host side by exporting CADDY_HOST_PORT.
+      - "${CADDY_HOST_PORT:-38080}:8080"

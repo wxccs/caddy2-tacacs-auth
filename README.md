@@ -13,6 +13,7 @@ TACACS+ Authentication Module for Caddy 2
 - [Examples](#examples)
 - [Authentication Flow](#authentication-flow)
 - [Limitations](#limitations)
+- [Testing](#testing)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -33,6 +34,7 @@ This module is designed to be drop-in compatible with `basic_auth` usage pattern
 - Concurrent authentication against multiple TACACS+ servers
 - Configurable timeout for authentication requests
 - Automatic IPv4/IPv6 detection for server addresses
+- Reports the real client IP as the NAC (`rem_addr`) to TACACS+, with trusted-proxy-aware `X-Forwarded-For` / `X-Real-IP` resolution
 - Same configuration semantics as Caddy's `basic_auth`
 - Seamless integration with Caddy's authentication chain
 - Works with both **Caddyfile** and **JSON** configurations
@@ -42,18 +44,21 @@ This module is designed to be drop-in compatible with `basic_auth` usage pattern
 
 ## Installation
 
+**Requirements:** Go 1.26+ and Caddy v2.10.2 (the version this module is built
+and tested against).
+
 Build Caddy with this module using **xcaddy**:
 
 ```bash
 xcaddy build \
   --with github.com/wxccs/caddy2-tacacs-auth
-````
+```
 
 Alternatively, include it manually in your Go build:
 
 ```go
 require (
-    github.com/wxccs/caddy2-tacacs-auth v0.0.0 // replace with correct version
+    github.com/wxccs/caddy2-tacacs-auth v0.1.0
 )
 
 replace github.com/wxccs/caddy2-tacacs-auth => ../path/to/local/caddy2-tacacs-auth
@@ -73,6 +78,7 @@ This module uses the same configuration syntax as `basic_auth`, with the followi
 | `timeout` | duration | Maximum time to wait for authentication responses. Default is 3 seconds.                     |
 | `realm`   | string   | Optional realm name displayed in the authentication prompt.                                  |
 | `cache_ttl` | duration | Time-to-live for authentication cache. Set to `0s` to disable caching (default: `0s`).        |
+| `trusted_proxies` | list | CIDR ranges of trusted reverse proxies. When the direct peer is within one of these ranges, the real client IP is taken from `X-Forwarded-For` / `X-Real-IP` and reported to the TACACS+ server as the NAC (`rem_addr`). Otherwise the peer address is used and forwarding headers are ignored. |
 
 Authentication logic:
 - If any server returns a successful authentication, access is granted immediately
@@ -218,11 +224,32 @@ The module implements the following authentication flow:
 
 ## Limitations
 
-* No retry logic — each server is tried once per authentication request
+* No retry logic - each server is tried once per authentication request
 * Does not support mapping TACACS+ attributes to Caddy context
 * Does not support fallback authentication mechanisms
 * Only supports username/password-based TACACS+ authentication
 * Large or high-latency TACACS+ networks may introduce delays
+
+---
+
+## Testing
+
+Unit tests run in-process (no external services) and cover the Caddyfile
+parser, provisioning, the HTTP authenticator, caching, and NAC / trusted-proxy
+resolution:
+
+```bash
+go test ./...
+```
+
+End-to-end integration tests run the module inside a real Caddy build (via
+xcaddy) against a real, third-party TACACS+ server, orchestrated with docker
+compose. They are guarded by the `integration` build tag and are skipped by a
+normal `go test ./...`. See [`test/README.md`](test/README.md) for details:
+
+```bash
+./test/run.sh
+```
 
 ---
 

@@ -1,0 +1,68 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	# Unauthenticated health endpoint used by the test harness to wait for
+	# the server to come up.
+	route /health {
+		respond "ok" 200
+	}
+
+	# PAP authentication against the tac_plus server.
+	route /pap/* {
+		tacacs_auth {
+			servers tacacs:49
+			secret testkey
+			mode pap
+			realm "PAP Area"
+		}
+		respond "pap-ok" 200
+	}
+
+	# ASCII (interactive) authentication.
+	route /ascii/* {
+		tacacs_auth {
+			servers tacacs:49
+			secret testkey
+			mode ascii
+		}
+		respond "ascii-ok" 200
+	}
+
+	# PAP with result caching enabled.
+	route /cache/* {
+		tacacs_auth {
+			servers tacacs:49
+			secret testkey
+			mode pap
+			cache_ttl 10m
+		}
+		respond "cache-ok" 200
+	}
+
+	# Failover: the first server (caddy:49) has no TACACS+ listener, so the
+	# dial is refused and the module must succeed against the second server.
+	route /failover/* {
+		tacacs_auth {
+			servers caddy:49 tacacs:49
+			secret testkey
+			mode pap
+			timeout 2s
+		}
+		respond "failover-ok" 200
+	}
+
+	# Trusted-proxy mode: trust all sources so X-Forwarded-For is used as the
+	# NAC (rem_addr). Verifies NAC propagation does not break authentication.
+	route /proxy/* {
+		tacacs_auth {
+			servers tacacs:49
+			secret testkey
+			mode pap
+			trusted_proxies 0.0.0.0/0
+		}
+		respond "proxy-ok" 200
+	}
+}

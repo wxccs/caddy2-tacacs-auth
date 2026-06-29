@@ -88,6 +88,18 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 			}
 			hta.CacheTTL = h.Val()
 
+		case "trusted_proxies":
+			args := h.RemainingArgs()
+			if len(args) == 0 {
+				return nil, h.Err("trusted_proxies requires at least one CIDR")
+			}
+			for _, c := range args {
+				if _, _, err := net.ParseCIDR(c); err != nil {
+					return nil, h.Errf("invalid trusted_proxies CIDR %q: %v", c, err)
+				}
+				hta.TrustedProxies = append(hta.TrustedProxies, c)
+			}
+
 		default:
 			return nil, h.Errf("unrecognized directive: %s", h.Val())
 		}

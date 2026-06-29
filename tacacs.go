@@ -8,14 +8,16 @@ import (
 	"sync"
 	"time"
 
-	tq "github.com/facebookincubator/tacquito"
+	"github.com/wxccs/tacacs/client"
+	"github.com/wxccs/tacacs/transport"
+	"github.com/wxccs/tacacs/types"
 )
 
 // checkTacacsConcurrent performs concurrent TACACS+ authentication against configured servers
 // Return values:
 // - bool: whether authentication succeeded (returns true if any server authenticates successfully)
 // - error: errors during authentication process (returns wrapped error if any server returns an error)
-func (hta HTTPTacacsAuth) checkTacacsConcurrent(user, pass string) (bool, error) {
+func (hta HTTPTacacsAuth) checkTacacsConcurrent(user, pass, remAddr string) (bool, error) {
 	// Check server configuration
 	if len(hta.Servers) == 0 {
 		return false, errors.New("no TACACS servers configured")
@@ -55,34 +57,8 @@ func (hta HTTPTacacsAuth) checkTacacsConcurrent(user, pass string) (bool, error)
 		go func(serverAddr string) {
 			defer wg.Done()
 
-			// Determine network type, default to IPv4
-			network := "tcp4"
-			// Auto-detect IPv6 addresses
-			if ip := net.ParseIP(serverAddr); ip != nil && ip.To4() == nil {
-				network = "tcp6"
-			}
-
-			// Create TACACS+ client
-			client, err := tq.NewClient(tq.SetClientDialer(network, serverAddr, []byte(hta.Secret)))
-			if err != nil {
-				resultsChan <- result{server: serverAddr, success: false, err: fmt.Errorf("failed to create client: %w", err)}
-				return
-			}
-			defer client.Close() // Ensure client connection is closed
-
-			// Perform authentication based on mode
-			success := false
-			switch mode {
-			case "pap":
-				success, err = hta.authenticatePAP(ctx, client, user, pass)
-			case "ascii":
-				success, err = hta.authenticateASCII(ctx, client, user, pass)
-			default:
-				err = fmt.Errorf("unsupported authentication mode: %s", mode)
-			}
-
-			// Send authentication result to channel
-			resultsChan <- result{server: serverAddr, success: success, err: err}
+			res := hta.authenticateServer(ctx, serverAddr, mode, user, pass, remAddr)
+			resultsChan <- result{server: serverAddr, success: res.success, err: res.err}
 		}(server)
 	}
 
@@ -117,142 +93,102 @@ func (hta HTTPTacacsAuth) checkTacacsConcurrent(user, pass string) (bool, error)
 	return false, nil
 }
 
-// authenticatePAP performs PAP authentication using the TACACS+ protocol
-// PAP mode sends username and password in a single request, more efficient but less secure
-func (hta HTTPTacacsAuth) authenticatePAP(ctx context.Context, client *tq.Client, user, password string) (bool, error) {
-	// Build PAP authentication request packet
-	req := tq.NewPacket(
-		tq.SetPacketHeader(
-			tq.NewHeader(
-				tq.SetHeaderVersion(tq.Version{MajorVersion: tq.MajorVersion, MinorVersion: tq.MinorVersionOne}),
-				tq.SetHeaderType(tq.Authenticate),
-				tq.SetHeaderRandomSessionID(), // Generate random session ID
-			),
-		),
-		tq.SetPacketBodyUnsafe(
-			tq.NewAuthenStart(
-				tq.SetAuthenStartType(tq.AuthenTypePAP),        // Set authentication type to PAP
-				tq.SetAuthenStartAction(tq.AuthenActionLogin),  // Set action to login
-				tq.SetAuthenStartPrivLvl(tq.PrivLvl(1)),        // Set privilege level to 1
-				tq.SetAuthenStartUser(tq.AuthenUser(user)),     // Set username
-				tq.SetAuthenStartData(tq.AuthenData(password)), // Set password
-			),
-		),
-	)
+// authenOutcome is the result of a single-server authentication attempt.
+type authenOutcome struct {
+	success bool
+	err     error
+}
 
-	// Send authentication request
-	resp, err := client.Send(req)
+// authenticateServer dials one TACACS+ server and runs the configured authentication mode.
+func (hta HTTPTacacsAuth) authenticateServer(ctx context.Context, serverAddr, mode, user, pass, remAddr string) authenOutcome {
+	// Determine network type, default to IPv4
+	network := "tcp4"
+	// Auto-detect IPv6 addresses
+	if ip := net.ParseIP(serverAddr); ip != nil && ip.To4() == nil {
+		network = "tcp6"
+	}
+	// For host:port form, parse the host part to detect IPv6
+	if host, _, err := net.SplitHostPort(serverAddr); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			network = "tcp6"
+		}
+	}
+
+	// Establish transport connection. DialContext honors ctx, so a cancelled
+	// context aborts an in-flight dial; an established connection is not closed
+	// when ctx is cancelled (Go standard library behavior).
+	conn, err := transport.Dial(ctx, network, serverAddr, []byte(hta.Secret))
 	if err != nil {
-		return false, fmt.Errorf("authentication request failed: %w", err)
+		return authenOutcome{err: fmt.Errorf("failed to dial server: %w", err)}
+	}
+	defer conn.Close() // Ensure transport connection is closed
+
+	// Bound read/write time for the whole exchange. SetDeadline uses absolute
+	// time, so recompute against the remaining timeout budget.
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(3 * time.Second)
+	}
+	_ = conn.SetDeadline(deadline)
+
+	cli, err := client.New(conn)
+	if err != nil {
+		return authenOutcome{err: fmt.Errorf("failed to create client: %w", err)}
 	}
 
-	// Parse and check response
-	var body tq.AuthenReply
-	if err := tq.Unmarshal(resp.Body, &body); err != nil {
-		return false, fmt.Errorf("failed to unmarshal response: %w", err)
+	// Perform authentication based on mode
+	switch mode {
+	case "pap":
+		return hta.authenticatePAP(ctx, cli, user, pass, remAddr)
+	case "ascii":
+		return hta.authenticateASCII(ctx, cli, user, pass, remAddr)
+	default:
+		return authenOutcome{err: fmt.Errorf("unsupported authentication mode: %s", mode)}
 	}
+}
 
-	// Determine if authentication succeeded based on response status
-	return body.Status == tq.AuthenStatusPass, nil
+// authenticatePAP performs PAP authentication using the TACACS+ protocol
+// PAP mode sends username and password in a single START, more efficient but less secure
+func (hta HTTPTacacsAuth) authenticatePAP(ctx context.Context, cli *client.Client, user, password, remAddr string) authenOutcome {
+	reply, err := cli.Authenticate(ctx, client.AuthenRequest{
+		Action:  types.AuthenLogin,
+		PrivLvl: types.PrivLevelUser,
+		Type:    types.AuthenTypePAP,
+		Service: types.AuthenServiceLogin,
+		User:    user,
+		RemAddr: remAddr,
+		Data:    []byte(password),
+	}, nil)
+	if err != nil {
+		return authenOutcome{err: fmt.Errorf("authentication request failed: %w", err)}
+	}
+	return authenOutcome{success: reply.Status == types.AuthenStatusPass}
 }
 
 // authenticateASCII performs ASCII authentication using the TACACS+ protocol
-// ASCII mode sends username and password through multiple interactions, more secure but less efficient
-func (hta HTTPTacacsAuth) authenticateASCII(ctx context.Context, client *tq.Client, user, password string) (bool, error) {
-	// 1. Send initial authentication request, specifying ASCII authentication method
-	req := tq.NewPacket(
-		tq.SetPacketHeader(
-			tq.NewHeader(
-				tq.SetHeaderVersion(tq.Version{MajorVersion: tq.MajorVersion, MinorVersion: tq.MinorVersionDefault}),
-				tq.SetHeaderType(tq.Authenticate),
-				tq.SetHeaderRandomSessionID(),
-			),
-		),
-		tq.SetPacketBodyUnsafe(
-			tq.NewAuthenStart(
-				tq.SetAuthenStartType(tq.AuthenTypeASCII), // Set authentication type to ASCII
-				tq.SetAuthenStartAction(tq.AuthenActionLogin),
-				tq.SetAuthenStartPrivLvl(tq.PrivLvl(1)),
-			),
-		),
-	)
-
-	// Send initial request
-	resp, err := client.Send(req)
+// ASCII mode sends username and password through interactive CONTINUE exchanges,
+// more secure but less efficient. The contFn adapts to either GETUSER or GETPASS
+// prompts so both legacy and modern server implementations are supported.
+func (hta HTTPTacacsAuth) authenticateASCII(ctx context.Context, cli *client.Client, user, password, remAddr string) authenOutcome {
+	reply, err := cli.Authenticate(ctx, client.AuthenRequest{
+		Action:  types.AuthenLogin,
+		PrivLvl: types.PrivLevelUser,
+		Type:    types.AuthenTypeASCII,
+		Service: types.AuthenServiceLogin,
+		User:    user,
+		RemAddr: remAddr,
+	}, func(r client.AuthenReply) (string, error) {
+		switch r.Status {
+		case types.AuthenStatusGetUser:
+			return user, nil
+		case types.AuthenStatusGetPass:
+			return password, nil
+		default:
+			return "", fmt.Errorf("unexpected non-terminal authentication status: %v", r.Status)
+		}
+	})
 	if err != nil {
-		return false, fmt.Errorf("initial authentication request failed: %w", err)
+		return authenOutcome{err: fmt.Errorf("authentication request failed: %w", err)}
 	}
-
-	// 2. Receive server response, confirm need to send username
-	var body tq.AuthenReply
-	if err := tq.Unmarshal(resp.Body, &body); err != nil {
-		return false, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	// Check if server is requesting username
-	if body.Status != tq.AuthenStatusGetUser {
-		return false, fmt.Errorf("unexpected response status: %v", body.Status)
-	}
-
-	// 3. Send username
-	usernameReq := tq.NewPacket(
-		tq.SetPacketHeader(
-			tq.NewHeader(
-				tq.SetHeaderVersion(tq.Version{MajorVersion: tq.MajorVersion, MinorVersion: tq.MinorVersionDefault}),
-				tq.SetHeaderType(tq.Authenticate),
-				tq.SetHeaderSessionID(resp.Header.SessionID), // Use the same session ID
-				tq.SetHeaderSeqNo(3),                         // Increment sequence number
-			),
-		),
-		tq.SetPacketBodyUnsafe(
-			tq.NewAuthenContinue(
-				tq.SetAuthenContinueUserMessage(tq.AuthenUserMessage(user)),
-			),
-		),
-	)
-
-	resp, err = client.Send(usernameReq)
-	if err != nil {
-		return false, fmt.Errorf("username response failed: %w", err)
-	}
-
-	// 4. Receive server response, confirm need to send password
-	if err := tq.Unmarshal(resp.Body, &body); err != nil {
-		return false, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	// Check if server is requesting password
-	if body.Status != tq.AuthenStatusGetPass {
-		return false, fmt.Errorf("unexpected response status: %v", body.Status)
-	}
-
-	// 5. Send password
-	passwordReq := tq.NewPacket(
-		tq.SetPacketHeader(
-			tq.NewHeader(
-				tq.SetHeaderVersion(tq.Version{MajorVersion: tq.MajorVersion, MinorVersion: tq.MinorVersionDefault}),
-				tq.SetHeaderType(tq.Authenticate),
-				tq.SetHeaderSessionID(resp.Header.SessionID), // Use the same session ID
-				tq.SetHeaderSeqNo(5),                         // Increment sequence number
-			),
-		),
-		tq.SetPacketBodyUnsafe(
-			tq.NewAuthenContinue(
-				tq.SetAuthenContinueUserMessage(tq.AuthenUserMessage(password)),
-			),
-		),
-	)
-
-	resp, err = client.Send(passwordReq)
-	if err != nil {
-		return false, fmt.Errorf("password response failed: %w", err)
-	}
-
-	// 6. Receive and parse final authentication result
-	if err := tq.Unmarshal(resp.Body, &body); err != nil {
-		return false, fmt.Errorf("failed to unmarshal final response: %w", err)
-	}
-
-	// Check if authentication succeeded
-	return body.Status == tq.AuthenStatusPass, nil
+	return authenOutcome{success: reply.Status == types.AuthenStatusPass}
 }

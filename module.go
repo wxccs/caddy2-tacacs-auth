@@ -26,18 +26,25 @@ func init() {
 // - Realm: HTTP basic authentication realm prompt
 // - Timeout: Connection timeout, default is 3 seconds
 // - CacheTTL: Authentication cache lifetime, set to 0s to disable cache (default)
+// - TrustedProxies: CIDR ranges of trusted reverse proxies. When the direct
+//   peer (req.RemoteAddr) falls within one of these ranges, the real client IP
+//   is taken from the X-Forwarded-For / X-Real-IP headers and sent to the
+//   TACACS+ server as the NAC (rem_addr) address. Otherwise the peer address
+//   is used and forwarding headers are ignored, preventing NAC spoofing.
 // - cache: Internal cache instance for storing authentication results
 // - logger: Caddy logger
 
 type HTTPTacacsAuth struct {
-	Servers  []string `json:"servers,omitempty"`
-	Secret   string   `json:"secret,omitempty"`
-	Mode     string   `json:"mode,omitempty"`
-	Realm    string   `json:"realm,omitempty"`
-	Timeout  string   `json:"timeout,omitempty"`
-	CacheTTL string   `json:"cache_ttl,omitempty"`
-	cache    *cache.Cache
-	logger   *zap.Logger
+	Servers        []string `json:"servers,omitempty"`
+	Secret         string   `json:"secret,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	Realm          string   `json:"realm,omitempty"`
+	Timeout        string   `json:"timeout,omitempty"`
+	CacheTTL       string   `json:"cache_ttl,omitempty"`
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
+	trustedNets    []*net.IPNet
+	cache          *cache.Cache
+	logger         *zap.Logger
 }
 
 // CaddyModule returns module information, meeting Caddy's module interface requirements
@@ -101,7 +108,72 @@ func (hta *HTTPTacacsAuth) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("no valid TACACS servers remain after validation")
 	}
 
+	// Parse trusted proxy CIDR ranges
+	hta.trustedNets = make([]*net.IPNet, 0, len(hta.TrustedProxies))
+	for _, c := range hta.TrustedProxies {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			return fmt.Errorf("invalid trusted_proxies CIDR %q: %v", c, err)
+		}
+		hta.trustedNets = append(hta.trustedNets, ipNet)
+	}
+
 	return nil
+}
+
+// clientNAC returns the network access client (NAC) address to send to the
+// TACACS+ server as rem_addr. It uses the direct peer address from
+// req.RemoteAddr. When the peer is a trusted proxy (its IP falls within a
+// configured trusted_proxies range), the real client IP is recovered from the
+// X-Forwarded-For chain (right-to-left, skipping trusted-proxy hops) or, as a
+// fallback, the X-Real-IP header. Forwarding headers from an untrusted peer
+// are ignored to prevent NAC spoofing.
+func (hta HTTPTacacsAuth) clientNAC(req *http.Request) string {
+	host, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil {
+		host = req.RemoteAddr
+	}
+	peerIP := net.ParseIP(host)
+	if peerIP == nil || !hta.isTrustedProxy(peerIP) {
+		return host
+	}
+
+	// Peer is trusted: walk X-Forwarded-For from right to left and return the
+	// first address that is not itself a trusted proxy.
+	if xff := req.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			ipStr := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(ipStr)
+			if ip == nil {
+				continue
+			}
+			if !hta.isTrustedProxy(ip) {
+				return ipStr
+			}
+		}
+	}
+
+	// Fall back to X-Real-IP if present and valid.
+	if xrip := strings.TrimSpace(req.Header.Get("X-Real-IP")); xrip != "" {
+		if net.ParseIP(xrip) != nil {
+			return xrip
+		}
+	}
+
+	// No usable forwarding header; use the peer address.
+	return host
+}
+
+// isTrustedProxy reports whether ip falls within any configured
+// trusted_proxies range.
+func (hta HTTPTacacsAuth) isTrustedProxy(ip net.IP) bool {
+	for _, n := range hta.trustedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // isValidServerAddr validates whether server address format is correct
@@ -139,8 +211,11 @@ func (hta HTTPTacacsAuth) Authenticate(w http.ResponseWriter, req *http.Request)
 		}
 	}
 
+	// Determine the NAC (rem_addr) to report to the TACACS+ server.
+	remAddr := hta.clientNAC(req)
+
 	// Perform TACACS+ authentication
-	ok, err := hta.checkTacacsConcurrent(user, pass)
+	ok, err := hta.checkTacacsConcurrent(user, pass, remAddr)
 	if err != nil {
 		// Authentication process error, return 500 error
 		http.Error(w, fmt.Sprintf("TACACS error: %v", err), http.StatusInternalServerError)
